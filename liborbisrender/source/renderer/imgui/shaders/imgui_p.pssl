@@ -8,10 +8,18 @@ struct PS_INPUT
 
 #include "imgui_srt_common.h"
 
+#if defined( __ORBIS__ )
 Texture2D tex : register(t0);
+#endif
 
+#if defined( __PROSPERO__ )
+Frame::ImguiSrtData userData : S_SRT_DATA;
+
+[CxxSymbol("Shader::imgui_agc_p")]
+#endif
 float4 main(PS_INPUT input) : S_TARGET_OUTPUT
 {
+#if defined( __ORBIS__ )
 	sce::Gnm::Sampler gnmSampler;
 	gnmSampler.init();
 	gnmSampler.setWrapMode(
@@ -28,4 +36,15 @@ float4 main(PS_INPUT input) : S_TARGET_OUTPUT
 
 	float4 out_col = input.m_col * tex.Sample(gnmSampler, input.m_uv);
     return out_col;
+#endif
+
+#if defined( __PROSPERO__ )
+	sce::Agc::Core::Sampler agcSampler;
+	agcSampler.init()
+		.setWrapMode(sce::Agc::Core::Sampler::WrapMode::kWrap, sce::Agc::Core::Sampler::WrapMode::kWrap, sce::Agc::Core::Sampler::WrapMode::kWrap)
+		.setXyFilterMode(sce::Agc::Core::Sampler::FilterMode::kBilinear, sce::Agc::Core::Sampler::FilterMode::kBilinear)
+		.setMipFilterMode(sce::Agc::Core::Sampler::MipFilterMode::kLinear);
+
+	return input.m_col * userData.m_drawData->m_texture.Sample(agcSampler, input.m_uv);
+#endif
 }

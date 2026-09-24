@@ -22,6 +22,7 @@
     <ClCompile Include="source\renderer\imgui\imgui_widgets.cpp" />
     <ClCompile Include="source\renderer\utils\texture.cpp" />
     <ClCompile Include="source\renderer\hooks\sce_kernel.cpp" />
+    <ClCompile Include="source\renderer\pm4\pm4_render_target.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="source\renderer\render_context.h" />
@@ -43,6 +44,7 @@
     <ClInclude Include="source\renderer\imgui\imstb_truetype.h" />
     <ClInclude Include="source\renderer\imgui\stb_image.h" />
     <ClInclude Include="source\renderer\utils\texture.h" />
+    <ClInclude Include="source\renderer\pm4\pm4_render_target.h" />
   </ItemGroup>
   <ItemGroup>
     <WavePsslc Include="source\renderer\imgui\shaders\imgui_vv.pssl" />

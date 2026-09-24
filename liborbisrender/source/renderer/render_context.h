@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <atomic>
 #include <kernel.h>
 
 #include <gnm.h>
@@ -9,6 +10,8 @@
 #include <shader_liveediting.h>
 
 #include <liborbisutil.h>
+
+#include "render_context_base.h"
 
 #include "imgui/backend/imgui_impl_orbis.h"
 #include "imgui/backend/imgui_impl_gnm.h"
@@ -19,46 +22,61 @@ struct SceVideoOutBuffer
 {
 	void* videoBuffer;
 	size_t idk;
+	char _0x00[0x10];
 };
 
+
+// bits - 0x298
+// width - 0x214
 struct SceVideoOutBuffers
 {
 	char _0x00[0x48];
 	SceVideoOutBuffer buffers[5];	// 0x48
-	char _0x98[0xF8];
-	unsigned int formatBits;		// 0x190
-	char _0x194[0x08];
-	int width;						// 0x19C
-	int height;						// 0x1A0
+	char _0xA0[0x1B0];				// 0xE8
+	unsigned int formatBits;		// 0x298
+	char unk[8];
+	int width;
+	int height;
 };
 
-enum render_label
+// Which of the three flip entry points is driving the overlay. All three are hooked
+// because there's no way to know up front which one a game uses, but some games call
+// more than one of them (e.g. a submit path on the RHI thread plus sceVideoOutSubmitFlip
+// on the present thread). Letting more than one drive the user callback re-enters ImGui's
+// single global frame state and trips "Forgot to call Render() or EndFrame() at the end
+// of the previous frame?", so the first path to fire claims the overlay and the other two
+// forward straight to the original for the rest of the process.
+enum class flip_path
 {
-	label_active = 0x0,
-	label_free = 0x1,
+	none = 0,
+	gnm,
+	gnm_workload,
+	video_out,
 };
 
+// label_active/label_free, and the RenderBeforeFlip/FunctionImGui/FunctionRenderDebug/
+// StateRunning/StateDestroying/UnlockFps bits, now live in render_context_base.h's
+// render_label_base/render_flags_base — identical on both backends, so no reason to
+// define them twice. Only the ORBIS-specific bits stay here, filling the gaps left
+// between the shared ones (see the comment in render_flags_base for which bit is which).
 enum render_flags
 {
-	RenderBeforeFlip = 1 << 0,
-
 	SubmitSelf = 1 << 1,
 
-	FunctionImGui = 1 << 2,
-	FunctionRenderDebug = 1 << 3,
-
-	HookFlip = 1 << 4,
-	HookFlipForWorkload = 1 << 5,
-	HookFlipVideoOut = 1 << 6,
-
-	StateRunning = 1 << 7,
-	StateDestroying = 1 << 8,
+	// 1 << 4, 1 << 5, 1 << 6 formerly selected which of sceGnmSubmitAndFlipCommandBuffers
+	// / ...ForWorkload / sceVideoOutSubmitFlip to hook (HookFlip / HookFlipForWorkload /
+	// HookFlipVideoOut). create() now always hooks all three and works out which one
+	// actually drives the overlay at runtime instead — see flip_path / claim_flip_path.
 
 	FlipModeVSync = 1 << 9,
 
-	UnlockFps = 1 << 10,
+	InjectDCB = 1 << 11, // Inject overlay DCB into game's submit batch to eliminate scan-out race
 
-	InjectDCB = 1 << 11  // Inject overlay DCB into game's submit batch to eliminate scan-out race
+	// Source render target buffer/width/height/format from the game's own PM4 stream
+	// (see pm4::find_largest_render_target) instead of the private SceVideoOutBuffers
+	// struct. Targets are populated live by the sceGnmSubmitAndFlip* hooks as the game
+	// submits, rather than being derived up front in create_render_targets().
+	UsePm4RenderTarget = 1 << 12
 };
 
 struct frame_context
@@ -66,12 +84,6 @@ struct frame_context
 	sce::Gnmx::LightweightGfxContext* context;
 	sce::Gnm::RenderTarget* target;
 	volatile uint64_t* context_label;
-};
-
-struct debug_context
-{
-	uint64_t last_frame_time;
-	std::vector<float> frame_fps_history;
 };
 
 class eqevent
@@ -88,7 +100,12 @@ public:
 	std::string name;
 };
 
-class render_context
+// Same shape as render_context_base's debug_context_base — kept as an alias (rather
+// than switching every debug_ctx.field / get_debug_context() caller in
+// render_context.cpp over to the base's type name) purely to minimize the diff here.
+using debug_context = debug_context_base;
+
+class render_context : public render_context_base
 {
 public:
 	static bool create(uint32_t flags, std::function<void(int)> user_callback = nullptr, std::function<void(ImGuiIO&)> load_fonts_cb = nullptr);
@@ -103,19 +120,18 @@ public:
 
 	static texture create_texture(const std::string& file, bool should_use_cache = false);
 
-	static const int get_target_count();
 	static bool is_target_srgb();
-	static bool is_initialized();
-
-	static void set_user_callback(std::function<void(int)> callback) { user_callback = callback; }
 
 	static uint32_t get_video_handle() { return video_out_handle; }
 	static uint64_t get_video_module_base() { return video_out_module_base; }
 	static SceVideoOutBuffers* get_video_out_info() { return video_out_info; }
-	static debug_context& get_debug_context() { return debug_ctx; }
 
-	static liborbisutil::memory::direct_memory_allocator* get_garlic_allocator() { return garlic_memory_allocator; }
-	static liborbisutil::memory::direct_memory_allocator* get_onion_allocator() { return onion_memory_allocator; }
+	// Current display size, regardless of source: video_out_info normally, or the
+	// PM4-captured render target under UsePm4RenderTarget (video_out_info is never
+	// populated in that mode, so get_video_out_info() alone isn't safe to use for this).
+	// Returns false if nothing is known yet (e.g. UsePm4RenderTarget before the game's
+	// first submit) — callers should skip using width/height for that frame.
+	static bool get_display_size(uint32_t& out_width, uint32_t& out_height);
 
 	static std::vector<texture>& get_textures() { return textures; }
 	static std::vector<sce::Gnm::RenderTarget>& get_render_targets() { return render_targets; }
@@ -126,15 +142,15 @@ public:
 	static uint32_t get_current_frame_index() { return curr_frame_index; }
 	static uint32_t get_previous_frame_index() { return prev_frame_index; }
 
-	static uint32_t get_flags() { return flags; }
-	static void set_flags(uint32_t new_flags) { flags = new_flags; }
-	static void add_flags(uint32_t new_flags) { flags |= new_flags; }
-
 	static void dump_render_targets();
 	static void dump_textures();
+
+	// Largest render target seen in the most recent submit, reconstructed from the
+	// game's own PM4 command stream (see pm4::find_largest_render_target). Distinct
+	// from get_render_targets(), which are the overlay's own targets tied to the
+	// swapchain buffer.
+	static bool get_captured_render_target(sce::Gnm::RenderTarget& out) { if (!has_captured_render_target) return false; out = captured_render_target; return true; }
 private:
-	static bool create_garlic_allocator(size_t size);
-	static bool create_onion_allocator(size_t size);
 	static bool create_device();
 	static bool create_render_targets();
 	static bool create_event_queue();
@@ -142,9 +158,21 @@ private:
 
 	static void clear_submits();
 
+	// True only for the flip path that owns the overlay: the first path to call this
+	// claims it, and every other path gets false from then on. See flip_path above.
+	static bool claim_flip_path(flip_path path);
+
+	// True once every display buffer slot has a render target, i.e. there's nothing
+	// left for the submit observers to look for.
+	static bool all_render_target_slots_captured();
+
+	// Scans a plain (non-flip) submit and stashes what it finds as the pending capture.
+	static void observe_submit(void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, uint32_t count);
+
+	// Works out this flip's render target and binds it to the given display buffer slot.
+	static void capture_flip_render_target(void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, uint32_t count, uint32_t displayBufferIndex);
+
 	static void release_hooks();
-	static void release_garlic_allocator();
-	static void release_onion_allocator();
 	static void release_device();
 	static void release_render_targets();
 	static void release_event_queue();
@@ -161,24 +189,16 @@ private:
 
 	inline static sce::Gnmx::LightweightGfxContext* current_lw_context;
 
-	inline static liborbisutil::memory::direct_memory_allocator* garlic_memory_allocator;
-	inline static liborbisutil::memory::direct_memory_allocator* onion_memory_allocator;
 	inline static SceVideoOutBuffers* video_out_info;
-	inline static debug_context debug_ctx;
 
 	inline static std::vector<sce::Gnm::RenderTarget> render_targets;
 	inline static bool target_is_srgb;
 
 	// per instance context
+	static constexpr uint32_t kMaxFrameContexts = 3; // hard cap on distinct displayBufferIndex slots we support
 	inline static sce::Gnmx::LightweightGfxContext* context;
-	inline static frame_context* frame_contexts[3];
+	inline static frame_context* frame_contexts[kMaxFrameContexts];
 	inline static eqevent eop_event_queue;
-	inline static int target_count;
-
-	// user callback (supplied to the renderer, used in hooks)
-	inline static std::function<void(int)> user_callback;
-
-	inline static uint32_t flags;
 
 	// release objects (used when releasing)
 	inline static volatile uint64_t* release_label;
@@ -192,6 +212,23 @@ private:
 	inline static bool dump_dcb;
 	inline static bool dcb_frame_ready = false;
 
+	inline static sce::Gnm::RenderTarget captured_render_target;
+	inline static bool has_captured_render_target = false;
+
+	// Most recent target seen by the plain submit hooks. Many games do all of their
+	// rendering through sceGnmSubmitCommandBuffers and hand the flip call a small
+	// flip-only command buffer with no draws in it at all, so the target has to be
+	// picked up from the submits that precede the flip and applied when it arrives.
+	inline static sce::Gnm::RenderTarget pending_render_target;
+	inline static bool has_pending_render_target = false;
+
+	// One entry per displayBufferIndex slot: once a render target has been captured for
+	// a slot, its buffer/format/size don't change frame to frame, so the submit hooks
+	// stop re-scanning that slot's DCBs on every call.
+	inline static bool render_target_slot_captured[kMaxFrameContexts] = {};
+
+	inline static std::atomic<flip_path> flip_owner{ flip_path::none };
+
 	// detours...
 	inline static liborbisutil::hook::manager detour_manager;
 
@@ -200,7 +237,15 @@ private:
 	inline static liborbisutil::hook::detour sceGnmSubmitAndFlipCommandBufferForWorkload_d;
 	inline static liborbisutil::hook::detour sceVideoOutSubmitFlip_d;
 
+	// Observers only: these never drive the overlay and never alter the submit, they
+	// just get a look at the command buffers the game actually renders through.
+	inline static liborbisutil::hook::detour sceGnmSubmitCommandBuffers_d;
+	inline static liborbisutil::hook::detour sceGnmSubmitCommandBuffersForWorkload_d;
+
 	static int sceGnmSubmitAndFlipCommandBuffers_h(uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes, uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 	static int sceGnmSubmitAndFlipCommandBuffersForWorkload_h(int workloadId, uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes, uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
 	static int sceVideoOutSubmitFlip_h(uint32_t videoOutHandle, uint32_t displayBufferIndex, uint32_t flipMode, int64_t flipArg);
+
+	static int sceGnmSubmitCommandBuffers_h(uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes);
+	static int sceGnmSubmitCommandBuffersForWorkload_h(uint64_t workload, uint32_t count, void* dcbGpuAddrs[], uint32_t* dcbSizesInBytes, void* ccbGpuAddrs[], uint32_t* ccbSizesInBytes);
 };

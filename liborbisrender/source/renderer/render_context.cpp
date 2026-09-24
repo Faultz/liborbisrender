@@ -4,8 +4,8 @@ const constexpr liborbisutil::memory::pattern<13> sceVideoOutGet_sig{
 	"E8 {????????} 48 85 C0 74 ?? 49 89 C6"
 };
 
-const constexpr liborbisutil::memory::pattern<9> video_out_handle_sig{
-	"8B 3D {????????} 45 31 FF"
+const constexpr liborbisutil::memory::pattern<11> video_out_handle_sig{
+	"E8 {????????} 8B 1D ?? ?? ?? ??"
 };
 
 void* allocMem(size_t size, void* userData)
@@ -54,6 +54,19 @@ bool eqevent::wait()
 	return true;
 }
 
+bool render_context::claim_flip_path(flip_path path)
+{
+	auto owner = flip_path::none;
+	if (flip_owner.compare_exchange_strong(owner, path))
+	{
+		LOG_INFO("overlay bound to flip path %d\n", static_cast<int>(path));
+		return true;
+	}
+
+	// compare_exchange_strong wrote the current owner back into 'owner' on failure
+	return owner == path;
+}
+
 bool render_context::create(uint32_t flags, std::function<void(int)> user_callback, std::function<void(ImGuiIO&)> load_fonts_cb)
 {
 	if (is_initialized())
@@ -63,13 +76,9 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 
 	render_context::flags = flags;
 	render_context::user_callback = user_callback;
+	flip_owner.store(flip_path::none);
 
-	if (!create_garlic_allocator(25_MB))
-	{
-		return false;
-	}
-
-	if (!create_onion_allocator(25_MB))
+	if (!create_allocators(25_MB, 25_MB))
 	{
 		return false;
 	}
@@ -82,52 +91,85 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 	release_label = reinterpret_cast<volatile uint64_t*>(garlic_memory_allocator->allocate(sizeof(uint64_t), 8, "release label"));
 	*release_label = label_active;
 
-	auto sceVideoOutGet_addr = sceVideoOutGet_sig.sigscan("sceVideoOutGet", "libSceVideoOut.sprx");
-	if (!sceVideoOutGet_addr)
+	if (flags & UsePm4RenderTarget)
 	{
-		LOG_ERROR("failed to find sceVideoOutGet address\n");
-		return false;
+		// Nothing here comes from SceVideoOutBuffers or the sigscanned handle/get
+		// lookups below — video_out_handle is instead filled in from the videoOutHandle
+		// parameter the submit hooks already receive (see sce_gnm.cpp), and
+		// video_out_info is never touched at all. displayBufferIndex is likewise the
+		// natural source of truth for slot identity, but its range isn't known until the
+		// game actually submits, and frame_contexts/render_targets have to exist before
+		// then, so just use the full slot cap the arrays support; any indices the game
+		// never uses simply stay unpopulated/unused.
+		video_out_info = nullptr;
+		video_out_handle = 0;
+		target_count = kMaxFrameContexts;
 	}
-
-	sceVideoOutGet_addr = liborbisutil::memory::read_offset(sceVideoOutGet_addr);
-
-	auto video_out_handle_addr = video_out_handle_sig.sigscan("video_out_handle", "libSceVideoOut.sprx");
-	if (!video_out_handle_addr)
+	else
 	{
-		LOG_ERROR("failed to find video out handle address\n");
-		return false;
-	}
+		auto sceVideoOutGet_addr = sceVideoOutGet_sig.sigscan("sceVideoOutGet", "libSceVideoOut.sprx");
+		if (!sceVideoOutGet_addr)
+		{
+			LOG_ERROR("failed to find sceVideoOutGet address\n");
+			return false;
+		}
 
-	video_out_handle_addr = liborbisutil::memory::read_offset(video_out_handle_addr);
+		sceVideoOutGet_addr = liborbisutil::memory::read_offset(sceVideoOutGet_addr);
+
+		auto video_out_handle_addr = video_out_handle_sig.sigscan("video_out_handle", "libSceVideoOut.sprx");
+		if (!video_out_handle_addr)
+		{
+			LOG_ERROR("failed to find video out handle address\n");
+			return false;
+		}
+
+		video_out_handle_addr = liborbisutil::memory::read_offset(video_out_handle_addr);
 
 #if defined(SCE_VIDEO_OUT_GET_OFFSET) && defined(SCE_VIDEO_OUT_HANDLE_OFFSET)
-	auto videoOutBase = resolve::get_module_address("libSceVideoOut.sprx");
-	auto sceVideoOutGet = (void*(*)(int))(videoOutBase + SCE_VIDEO_OUT_GET_OFFSET);
-	video_out_handle = *(int*)(videoOutBase + SCE_VIDEO_OUT_HANDLE_OFFSET);
+		auto videoOutBase = resolve::get_module_address("libSceVideoOut.sprx");
+		auto sceVideoOutGet = (void*(*)(int))(videoOutBase + SCE_VIDEO_OUT_GET_OFFSET);
+		video_out_handle = *(int*)(videoOutBase + SCE_VIDEO_OUT_HANDLE_OFFSET);
 #else
-	auto sceVideoOutGet = (void*(*)(int))sceVideoOutGet_addr;
-	video_out_handle = *(int*)video_out_handle_addr;
+		auto sceVideoOutGet = (void*(*)(int, int))sceVideoOutGet_addr;
+		auto resolved = liborbisutil::resolve::get_module_address("libSceVideoOut.sprx", 0x0000000000182F0);
+
+		printf("resolved video out handle: 0x%08X\n", resolved);
+
+		auto sceGetVideoHandle = (int(*)(int))resolved;
+
+		video_out_handle = sceGetVideoHandle(0);
+
+		LOG_DEBUG("sceVideoOutGet address: 0x%p\n", sceVideoOutGet);
+		LOG_DEBUG("video out handle address: 0x%p\n", video_out_handle_addr);
+		LOG_DEBUG("video out handle: 0x%08X\n", video_out_handle);
 #endif
 
-	auto video_out = sceVideoOutGet(video_out_handle);
-	if(!video_out)
-	{
-		LOG_ERROR("failed to get video out info\n");
-		return false;
+		auto video_out = sceVideoOutGet(video_out_handle, 0);
+		if(!video_out)
+		{
+			LOG_ERROR("failed to get video out info\n");
+			return false;
+		}
+
+		video_out_info = *(SceVideoOutBuffers**)video_out;
+
+		int buffer_count = 0;
+		while (true) {
+			auto buffer = video_out_info->buffers[buffer_count].videoBuffer;
+			if (buffer == 0)
+				break;
+
+			buffer_count++;
+		}
+
+		if (buffer_count > static_cast<int>(kMaxFrameContexts))
+		{
+			LOG_WARNING("video out reports %d buffers, capping at %u frame contexts\n", buffer_count, kMaxFrameContexts);
+			buffer_count = static_cast<int>(kMaxFrameContexts);
+		}
+
+		target_count = buffer_count;
 	}
-
-	video_out_info = *(SceVideoOutBuffers**)video_out;
-
-	int buffer_count = 0;
-	while (true) {
-		auto buffer = video_out_info->buffers[buffer_count].videoBuffer;
-		if (buffer == 0)
-			break;
-
-		buffer_count++;
-	}
-
-	target_count = buffer_count;
 
 	if (!create_device())
 	{
@@ -190,35 +232,21 @@ bool render_context::create(uint32_t flags, std::function<void(int)> user_callba
 		return false;
 	}
 
-	if (is_gnm_driver_loaded)
-	{
-		if (render_context::flags & HookFlip)
-		{
-			detour_manager.create("sceGnmSubmitAndFlipCommandBuffers", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffers", sceGnmSubmitAndFlipCommandBuffers_h);
+	// A game only ever calls one of these three flip paths in practice, so there's
+	// nothing to pick: both driver modules are already required to be loaded above (we
+	// bailed out otherwise), so hook all three unconditionally — whichever one the game
+	// actually uses is the one that fires, and the other two just sit dormant.
+	detour_manager.create("sceGnmSubmitAndFlipCommandBuffers", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffers", sceGnmSubmitAndFlipCommandBuffers_h);
+	sceGnmSubmitAndFlipCommandBuffer_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffers");
+	sceGnmSubmitAndFlipCommandBuffer_d.enable();
 
-			sceGnmSubmitAndFlipCommandBuffer_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffers");
-			sceGnmSubmitAndFlipCommandBuffer_d.enable();
-		}
+	detour_manager.create("sceGnmSubmitAndFlipCommandBuffersForWorkload", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffersForWorkload", sceGnmSubmitAndFlipCommandBuffersForWorkload_h);
+	sceGnmSubmitAndFlipCommandBufferForWorkload_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffersForWorkload");
+	sceGnmSubmitAndFlipCommandBufferForWorkload_d.enable();
 
-		if (render_context::flags & HookFlipForWorkload)
-		{
-			detour_manager.create("sceGnmSubmitAndFlipCommandBuffersForWorkload", gnm_driver_library, "sceGnmSubmitAndFlipCommandBuffersForWorkload", sceGnmSubmitAndFlipCommandBuffersForWorkload_h);
-
-			sceGnmSubmitAndFlipCommandBufferForWorkload_d = *detour_manager.get("sceGnmSubmitAndFlipCommandBuffersForWorkload");
-			sceGnmSubmitAndFlipCommandBufferForWorkload_d.enable();
-		}
-	}
-
-	if (is_sce_video_out_loaded)
-	{
-		if (render_context::flags & HookFlipVideoOut)
-		{
-			detour_manager.create("sceVideoOutSubmitFlip", "libSceVideoOut.sprx", "sceVideoOutSubmitFlip", sceVideoOutSubmitFlip_h, false);
-
-			sceVideoOutSubmitFlip_d = *detour_manager.get("sceVideoOutSubmitFlip");
-			sceVideoOutSubmitFlip_d.enable();
-		}
-	}
+	detour_manager.create("sceVideoOutSubmitFlip", "libSceVideoOut.sprx", "sceVideoOutSubmitFlip", sceVideoOutSubmitFlip_h, false);
+	sceVideoOutSubmitFlip_d = *detour_manager.get("sceVideoOutSubmitFlip");
+	sceVideoOutSubmitFlip_d.enable();
 
 	return true;
 }
@@ -233,6 +261,8 @@ void render_context::release()
 		return;
 
 	flags |= StateDestroying;
+	flip_owner.store(flip_path::none);
+	has_pending_render_target = false;
 
 	release_hooks();
 	clear_submits();
@@ -254,8 +284,7 @@ void render_context::release()
 	release_render_targets();
 	release_event_queue();
 	release_contexts();
-	release_garlic_allocator();
-	release_onion_allocator();
+	release_allocators();
 
 	LOG_INFO("render context cleanup done!\n");
 }
@@ -270,6 +299,9 @@ bool render_context::begin_frame(int flip_index)
 	if (flags & StateDestroying)
 		return false;
 
+	// flip_index is the game's displayBufferIndex, so don't trust it to be in range
+	if (flip_index < 0 || flip_index >= target_count)
+		return false;
 
 	dcb_frame_ready = false;
 
@@ -292,8 +324,20 @@ bool render_context::begin_frame(int flip_index)
 
 	current_lw_context->setDepthRenderTarget(nullptr);
 
-	current_lw_context->setScreenScissor(0, 0, video_out_info->width, video_out_info->height);
-	current_lw_context->setupScreenViewport(0, 0, video_out_info->width, video_out_info->height, 0.5f, 0.5f);
+	uint32_t viewport_width  = 0;
+	uint32_t viewport_height = 0;
+
+	if (!get_display_size(viewport_width, viewport_height))
+	{
+		// Nothing known yet — this can only happen under UsePm4RenderTarget if the
+		// game's very first submit had no setRenderTarget packet we could find. Skip
+		// drawing rather than set a zero-sized viewport.
+		current_lw_context->popMarker();
+		return false;
+	}
+
+	current_lw_context->setScreenScissor(0, 0, viewport_width, viewport_height);
+	current_lw_context->setupScreenViewport(0, 0, viewport_width, viewport_height, 0.5f, 0.5f);
 
 	current_lw_context->popMarker();
 
@@ -332,22 +376,54 @@ void render_context::update_frame()
 
 			ImGui::Text("Frame Index: %d", curr_frame_index);
 
-			if (sce::Gnm::isRazorLoaded()) 
+			if (sce::Gnm::isRazorLoaded())
 			{
+				ImGui::Separator();
+
 				if (ImGui::Button("Dump DCB"))
 				{
 					dump_dcb = true;
 				}
 			}
 
+			ImGui::Separator();
+
 			ImGui::BeginGroup();
 			{
-				// display video info
-				ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.7f, 1.0f, 1.0f));
-				ImGui::Text("Video Info:");
-				ImGui::Text("Width: %dx%d", video_out_info->width, video_out_info->height);
-				ImGui::Text("Format Bits: 0x%X", video_out_info->formatBits);
-				ImGui::PopStyleColor();
+				// display video info — only the heading is tinted; body stays default text color
+				ImVec4 video_heading_color(0.4f, 0.7f, 1.0f, 1.0f);
+
+				if (flags & UsePm4RenderTarget)
+				{
+					sce::Gnm::RenderTarget captured;
+
+					ImGui::TextColored(video_heading_color, "Video Info (PM4-captured):");
+
+					if (get_captured_render_target(captured))
+					{
+						ImGui::Text("Width: %dx%d", captured.getWidth(), captured.getHeight());
+
+						if (ImGui::TreeNode("Render Target Detail"))
+						{
+							ImGui::Text("Format: 0x%08X", captured.getDataFormat().m_asInt);
+							ImGui::Text("Tile Mode: %d", (int)captured.getTileMode());
+							ImGui::Text("Pitch: %d px", captured.getPitch());
+							ImGui::Text("Base Addr: 0x%p", captured.getBaseAddress());
+							ImGui::Text("Slot: displayBufferIndex %d", curr_frame_index);
+							ImGui::TreePop();
+						}
+					}
+					else
+					{
+						ImGui::TextDisabled("Width: <none captured yet>");
+					}
+				}
+				else
+				{
+					ImGui::TextColored(video_heading_color, "Video Info:");
+					ImGui::Text("Width: %dx%d", video_out_info->width, video_out_info->height);
+					ImGui::Text("Format Bits: 0x%X", video_out_info->formatBits);
+				}
 			}
 			ImGui::EndGroup();
 
@@ -426,17 +502,27 @@ texture render_context::create_texture(const std::string& file, bool should_use_
 	return tex;
 }
 
-const int render_context::get_target_count()
-{
-	return target_count;
-}
 bool render_context::is_target_srgb()
 {
 	return target_is_srgb;
 }
-bool render_context::is_initialized()
+
+bool render_context::get_display_size(uint32_t& out_width, uint32_t& out_height)
 {
-	return flags & StateRunning;
+	if (flags & UsePm4RenderTarget)
+	{
+		sce::Gnm::RenderTarget captured;
+		if (!get_captured_render_target(captured))
+			return false;
+
+		out_width  = captured.getWidth();
+		out_height = captured.getHeight();
+		return true;
+	}
+
+	out_width  = video_out_info->width;
+	out_height = video_out_info->height;
+	return true;
 }
 
 void render_context::dump_render_targets()
@@ -452,49 +538,6 @@ void render_context::dump_render_targets()
 	}
 }
 
-bool render_context::create_garlic_allocator(size_t size)
-{
-
-	garlic_memory_allocator = new liborbisutil::memory::direct_memory_allocator(size, SCE_KERNEL_WC_GARLIC, "render context garlic", SCE_KERNEL_MAIN_DMEM_SIZE + 500_MB);
-	if (!garlic_memory_allocator->initialised)
-	{
-		auto buffer = liborbisutil::resolve::get_module_address<off_t*>("direct-memory-plugin.sprx", "garlic_address");
-		if (buffer)
-		{
-			garlic_memory_allocator = new liborbisutil::memory::direct_memory_allocator(reinterpret_cast<void*>(*buffer), size, SCE_KERNEL_WC_GARLIC, "render context garlic");
-			if (garlic_memory_allocator->initialised)
-			{
-				LOG_DEBUG("using existing garlic allocator from address\n");
-				return true;
-			}
-		}
-		
-		return false;
-	}
-
-	return true;
-}
-bool render_context::create_onion_allocator(size_t size)
-{
-
-	onion_memory_allocator = new liborbisutil::memory::direct_memory_allocator(size, SCE_KERNEL_WB_ONION, "render context onion", SCE_KERNEL_MAIN_DMEM_SIZE + 500_MB);
-	if (!onion_memory_allocator->initialised)
-	{
-		auto buffer = liborbisutil::resolve::get_module_address<off_t*>("direct-memory-plugin.sprx", "onion_address");
-		if (buffer)
-		{
-			onion_memory_allocator = new liborbisutil::memory::direct_memory_allocator(reinterpret_cast<void*>(*buffer), size, SCE_KERNEL_WB_ONION, "render context onion");
-			if (onion_memory_allocator->initialised)
-			{
-				LOG_DEBUG("using existing onion allocator from address\n");
-				return true;
-			}
-		}
-
-		return false;
-	}
-	return true;
-}
 bool render_context::create_device()
 {
 	auto device = new sce::Gnmx::LightweightGfxContext();
@@ -526,6 +569,14 @@ bool render_context::create_device()
 bool render_context::create_render_targets()
 {
 	render_targets.resize(get_target_count());
+
+	if (flags & UsePm4RenderTarget)
+	{
+		// Left default-constructed (invalid) — populated live from the game's PM4
+		// stream each flip by the sceGnmSubmitAndFlip* hooks instead of being derived
+		// from SceVideoOutBuffers up front.
+		return true;
+	}
 
 	for (int i = 0; i < get_target_count(); i++)
 	{
@@ -614,25 +665,6 @@ void render_context::release_hooks()
 {
 	detour_manager.clear();
 }
-void render_context::release_garlic_allocator()
-{
-	if (garlic_memory_allocator)
-	{
-			delete garlic_memory_allocator;
-			garlic_memory_allocator = nullptr;
-		LOG_DEBUG("garlic memory allocator released\n");
-	}
-}
-void render_context::release_onion_allocator()
-{
-	if (onion_memory_allocator)
-	{
-			delete onion_memory_allocator;
-			onion_memory_allocator = nullptr;
-
-		LOG_DEBUG("onion memory allocator released\n");
-	}
-}
 void render_context::release_device()
 {
 	if (context)
@@ -645,6 +677,10 @@ void render_context::release_device()
 void render_context::release_render_targets()
 {
 	render_targets.clear();
+
+	has_captured_render_target = false;
+	for (uint32_t i = 0; i < kMaxFrameContexts; i++)
+		render_target_slot_captured[i] = false;
 }
 void render_context::release_event_queue()
 {

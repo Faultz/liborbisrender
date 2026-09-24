@@ -18,6 +18,9 @@ float4 srgb_to_linear(float4 color) {
 
 Frame::ImguiSrtData userData : S_SRT_DATA;
 
+#if defined( __PROSPERO__ )
+[CxxSymbol("Shader::imgui_agc_vv")]
+#endif
 PS_INPUT main(uint id : S_VERTEX_ID)
 {
 	Frame::ImDrawVert input = userData.m_frameData->m_vertex[id + userData.m_drawData->m_vtxOffset];

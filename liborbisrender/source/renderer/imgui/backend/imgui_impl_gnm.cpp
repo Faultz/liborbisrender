@@ -221,6 +221,8 @@ bool		ImGui_ImplGnm_CreateFontsTexture(std::function<void(ImGuiIO& io)> loadFont
 		for (auto& file : liborbisutil::directory_iterator("/data/ImGui Fonts/"))
 		{
 			io.Fonts->AddFontFromFileTTF(file.data(), 15.0f);
+
+			printf("Loaded font: %s\n", file.data());
 			fontsLoaded = true;
 		}
 

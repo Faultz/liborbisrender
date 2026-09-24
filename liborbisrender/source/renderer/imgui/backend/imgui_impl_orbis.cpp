@@ -3,7 +3,11 @@
 
 #include <ime_dialog.h>
 
-SceVideoOutBuffers* video;
+// Display size, refreshed every frame via render_context::get_display_size() —
+// caching a SceVideoOutBuffers* here would break under UsePm4RenderTarget, which
+// never populates that struct.
+static uint32_t g_display_width = 0;
+static uint32_t g_display_height = 0;
 
 // Backend data stored in io.BackendPlatformUserData to allow support for multiple Dear ImGui contexts
 // It is STRONGLY preferred that you use docking branch with multi-viewports (== single Dear ImGui context + multiple windows) instead of multiple Dear ImGui contexts.
@@ -36,8 +40,6 @@ bool ImGui_ImplOrbis_Init()
     bd->renderContext = nullptr;
 	bd->garlic_allocator = render_context::get_garlic_allocator();
 	bd->onion_allocator = render_context::get_onion_allocator();
-
-    video = render_context::get_video_out_info();
 
     bd->WantUpdateHasGamepad = true;
     bd->HasMouseControl = false;
@@ -75,15 +77,15 @@ static void ImGui_ImplOrbis_UpdateMouseData()
 
     if (abs(rightStickX) > 0.1f)
     {
-        io.MousePos.x += ((rightStickX * (float)video->width) / 80.0f);
-        if (io.MousePos.x > video->width - kMarginCursor) io.MousePos.x = video->width - kMarginCursor;
+        io.MousePos.x += ((rightStickX * (float)g_display_width) / 80.0f);
+        if (io.MousePos.x > g_display_width - kMarginCursor) io.MousePos.x = g_display_width - kMarginCursor;
         if (io.MousePos.x < 0) io.MousePos.x = 0;
     }
 
     if (abs(rightStickY) > 0.1f)
     {
-        io.MousePos.y += ((rightStickY * (float)video->height) / 80.0f);
-        if (io.MousePos.y > video->height - kMarginCursor) io.MousePos.y = video->height - kMarginCursor;
+        io.MousePos.y += ((rightStickY * (float)g_display_height) / 80.0f);
+        if (io.MousePos.y > g_display_height - kMarginCursor) io.MousePos.y = g_display_height - kMarginCursor;
         if (io.MousePos.y < 0) io.MousePos.y = 0;
     }
 
@@ -113,11 +115,11 @@ static void ImGui_ImplOrbis_UpdateTouchpad()
     {
         if (prevTouchData.id != 255 && prevTouchData.id == touchData.id)
         {
-            io.MousePos.x += ((touchData.input.x - prevTouchData.input.x) * (float)video->width / 2.0f);
-            if (io.MousePos.x > video->width - kMarginCursor)	io.MousePos.x = video->width - kMarginCursor;
+            io.MousePos.x += ((touchData.input.x - prevTouchData.input.x) * (float)g_display_width / 2.0f);
+            if (io.MousePos.x > g_display_width - kMarginCursor)	io.MousePos.x = g_display_width - kMarginCursor;
             if (io.MousePos.x < 0)								io.MousePos.x = 0;
-            io.MousePos.y += ((touchData.input.y - prevTouchData.input.y) * (float)video->height / 2.0f);
-            if (io.MousePos.y > video->height - kMarginCursor)	io.MousePos.y = video->height - kMarginCursor;
+            io.MousePos.y += ((touchData.input.y - prevTouchData.input.y) * (float)g_display_height / 2.0f);
+            if (io.MousePos.y > g_display_height - kMarginCursor)	io.MousePos.y = g_display_height - kMarginCursor;
             if (io.MousePos.y < 0)								io.MousePos.y = 0;
         }
 
@@ -161,8 +163,8 @@ static void ImGui_ImplOrbis_UpdateOsk()
             param.placeholder = L"Enter text";
             param.userId = SCE_USER_SERVICE_USER_ID_EVERYONE;
 
-            param.posx = (video->width / 2);
-            param.posy = (video->height / 2);
+            param.posx = (g_display_width / 2);
+            param.posy = (g_display_height / 2);
             param.horizontalAlignment = SCE_IME_HALIGN_CENTER;
             param.verticalAlignment = SCE_IME_VALIGN_CENTER;
             sceImeDialogInit(&param, nullptr);
@@ -272,12 +274,17 @@ void ImGui_ImplOrbis_NewFrame()
 {
     ImGuiIO& io = ImGui::GetIO();
 
-    // Setup display size (every frame to accommodate for window resizing)
+    // Setup display size (every frame to accommodate for window resizing, and because
+    // under UsePm4RenderTarget it can change slot-to-slot as the game submits).
+    // Keep the last known size if nothing's available yet (e.g. before the game's very
+    // first submit) rather than zeroing out a frame that was working fine.
+    render_context::get_display_size(g_display_width, g_display_height);
+
     int w, h;
     int display_w, display_h;
     int viewport[4];
-    viewport[2] = video->width;
-    viewport[3] = video->height;
+    viewport[2] = g_display_width;
+    viewport[3] = g_display_height;
     w = display_w = viewport[2];
     h = display_h = viewport[3];
     io.DisplaySize = ImVec2((float)w, (float)h);

@@ -1,7 +1,5 @@
 #pragma once
 
-#include <gnm.h>
-#include <gnmx.h>
 #include <pad.h>
 
 #include "../imgui.h"
